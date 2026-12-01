@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-Launcher для запуска трёх uvicorn-процессов: proxy, compat и dashboard.
+Launcher для uvicorn-процессов kasiro-proxy (максимум два процесса).
 
 Запускает:
-  - proxy: uvicorn на порту 5000 (test_proxy:app из корня проекта)
-  - dashboard: uvicorn на порту 5001 (dashboard:app из корня проекта)
+  - proxy: uvicorn на 0.0.0.0:5000 (test_proxy:app из корня проекта) — всегда
+  - dashboard: uvicorn на localhost:5001 (dashboard:app) — только с флагом --dashboard
 
-Все процессы работают в фоне, основной процесс ждёт их завершения.
-При Ctrl+C — лаунчер завершается мгновенно, НЕ убивая proxy-процессы (они остаются работать в фоне).
+Оба процесса работают в фоне, лаунчер ждёт их завершения.
+При Ctrl+C лаунчер завершается мгновенно, НЕ убивая дочерние процессы (они остаются работать).
+Полный вывод процессов пишется в proxy_launcher.log; в консоль попадают только значимые
+строки (см. PROXY_CONSOLE_FILTERS / DASHBOARD_CONSOLE_FILTERS) и любые ошибки.
 
 Использование:
-    python proxy_launcher.py                                 # по умолчанию: test_proxy:app + opencode_compat_proxy/proxy:app
+    python proxy_launcher.py                                 # proxy на 0.0.0.0:5000
     python proxy_launcher.py --proxy-app custom:app          # кастомное proxy приложение
     python proxy_launcher.py --dashboard                     # запустить также dashboard на порту 5001
     python proxy_launcher.py --dashboard --dashboard-port 8080  # dashboard на кастомном порту
@@ -26,9 +28,43 @@ import time
 from pathlib import Path
 
 
+# Маркеры ошибок: строки с ними показываются в консоли ВСЕГДА, минуя фильтр.
+ERROR_MARKERS = ("ERROR", "CRITICAL", "Traceback", "Exception", "Error")
+
+# Что из обычного (не ошибочного) вывода proxy показывать в консоли.
+# Остальное (uvicorn access-логи, debug-поток запросов) — только в лог-файл.
+PROXY_CONSOLE_FILTERS = (
+    "[retry]",
+    "[banned]",
+    "[ban_check]",
+    "[stats]",
+    "Uvicorn running on",
+    "Started server process",
+    "Application startup complete",
+    "Waiting for application startup",
+    "Shutting down",
+    "Application shutdown complete",
+    "Finished server process",
+    "Reloading...",
+)
+
+# Что из вывода dashboard показывать в консоли (старт/остановка uvicorn + ошибки).
+# Access-логи `INFO: 127.0.0.1 - "GET /api/stats"` в консоль не идут.
+DASHBOARD_CONSOLE_FILTERS = (
+    "Uvicorn running on",
+    "Started server process",
+    "Application startup complete",
+    "Waiting for application startup",
+    "Shutting down",
+    "Application shutdown complete",
+    "Finished server process",
+    "Reloading...",
+)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Запуск uvicorn-процесса reverse proxy"
+        description="Запуск uvicorn-процессов proxy (и опционально dashboard)"
     )
     parser.add_argument(
         "--proxy-app",
@@ -69,9 +105,10 @@ def parse_args():
 def create_process(name, cmd, env=None, cwd=None, logger=None):
     """Создаёт дочерний процесс и возвращает объект Popen."""
     if logger:
-        logger.info("[%s] Запуск: %s", name, " ".join(cmd))
+        # Команда и рабочая директория — в лог-файл (DEBUG), чтобы не засорять консоль.
+        logger.debug("[%s] Запуск: %s", name, " ".join(cmd))
         if cwd:
-            logger.info("[%s] Рабочая директория: %s", name, cwd)
+            logger.debug("[%s] Рабочая директория: %s", name, cwd)
     else:
         print(f"[{name}] Запуск: {' '.join(cmd)}")
         if cwd:
@@ -88,30 +125,67 @@ def create_process(name, cmd, env=None, cwd=None, logger=None):
     return process
 
 
+def matches_filter(line, filters):
+    """
+    Проверяет, подходит ли строка под один из шаблонов показа в консоли.
+
+    Args:
+        line: строка вывода процесса
+        filters: None — показывать всё (фильтрация выключена);
+                 str — подстрока;
+                 последовательность строк — любая из подстрок;
+                 callable(str) -> bool — собственный предикат.
+    """
+    if filters is None:
+        return True
+    if callable(filters):
+        try:
+            return bool(filters(line))
+        except Exception:
+            # Сбой фильтра не должен молча съедать вывод.
+            return True
+    if isinstance(filters, str):
+        return filters in line
+    return any(str(pattern) in line for pattern in filters)
+
+
 def stream_output(process, prefix, logger, output_to_console=True, console_filter=None):
     """
     Поток для чтения вывода процесса.
     Читает пока процесс жив или пока есть данные в буфере.
     Пишет в лог и (опционально) на консоль без блокировки основного цикла.
-    
+
+    Строки с ERROR/CRITICAL/Traceback/Exception/Error, а также продолжения
+    traceback'а выводятся в консоль всегда — фильтр на них не действует.
+
     Args:
         process: subprocess.Popen объект
         prefix: префикс для логов
         logger: logger объект
         output_to_console: если True — выводить на консоль, если False — только в файл
-        console_filter: если задано — выводить на консоль только строки содержащие этот текст
+        console_filter: что дополнительно пускать в консоль (см. matches_filter)
     """
+    in_traceback = False
     try:
         for line in process.stdout:
-            if line:
-                line_stripped = line.rstrip()
-                if logger:
-                    logger.debug("[%s] %s", prefix, line_stripped)
-                
-                # Проверка фильтра для консоли
-                if output_to_console:
-                    if console_filter is None or console_filter in line_stripped:
-                        print(f"[{prefix}] {line_stripped}", flush=True)
+            if not line:
+                continue
+            line_stripped = line.rstrip()
+            if logger:
+                logger.debug("[%s] %s", prefix, line_stripped)
+
+            if output_to_console:
+                is_error = any(marker in line_stripped for marker in ERROR_MARKERS)
+                if is_error or in_traceback or matches_filter(line_stripped, console_filter):
+                    print(f"[{prefix}] {line_stripped}", flush=True)
+
+            # Первая строка traceback'а включает «режим продолжения»: тела,
+            # которые сами по себе не матчатся фильтром, тоже попадут в консоль.
+            # Строка без отступа = класс исключения: печатается и закрывает режим.
+            if "Traceback (most recent call last)" in line_stripped:
+                in_traceback = True
+            elif in_traceback and line_stripped[:1] not in (" ", "\t"):
+                in_traceback = False
     except Exception as e:
         if logger:
             logger.debug("[%s] Ошибка чтения вывода: %s", prefix, e)
@@ -125,7 +199,7 @@ class UnbufferedFileHandler(logging.FileHandler):
 
 
 def setup_logging(workdir):
-    """Настраивает логирование в файл и консоль."""
+    """Настраивает логирование в файл и консоль. Возвращает (logger, log_file)."""
     log_file = workdir / "proxy_launcher.log"
     
     # Создаём logger
@@ -154,7 +228,7 @@ def setup_logging(workdir):
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
     
-    return logger
+    return logger, log_file
 
 
 def main():
@@ -165,28 +239,26 @@ def main():
     os.chdir(workdir)
     
     # Настраиваем логирование
-    logger = setup_logging(workdir)
-    logger.info("Рабочая директория: %s", workdir)
-    logger.info("Proxy приложение: %s", args.proxy_app)
-    
-    # Определяем пути к venv
+    logger, log_file = setup_logging(workdir)
+
+    # Определяем путь к venv. Proxy и dashboard запускаются из одного окружения.
     proxy_venv = workdir / ".venv"
-    
+    dashboard_venv = proxy_venv
+    logger.info("venv: %s", proxy_venv)
+
     # Проверяем существование venv
     if not proxy_venv.exists():
-        logger.error("Proxy venv не найден: %s", proxy_venv)
+        logger.error("venv не найден: %s (создайте окружение: uv sync)", proxy_venv)
         sys.exit(1)
-    
-        logger.info("Proxy venv: %s", proxy_venv)
-    
-    # Определяем путь к dashboard venv
-    dashboard_venv = workdir / ".venv"
-    logger.info("Dashboard venv: %s", dashboard_venv)
-    
+
     # Формируем команды для uvicorn с полными путями
     proxy_uvicorn = proxy_venv / "bin" / "uvicorn"
     dashboard_uvicorn = dashboard_venv / "bin" / "uvicorn"
-    
+
+    if not proxy_uvicorn.exists():
+        logger.error("uvicorn не найден в venv: %s (выполните: uv sync)", proxy_uvicorn)
+        sys.exit(1)
+
     proxy_cmd = [
         str(proxy_uvicorn),
         args.proxy_app,
@@ -200,6 +272,11 @@ def main():
     proxy_env = os.environ.copy()
     if args.debug:
         proxy_env["PROXY_DEBUG"] = "1"
+
+    # В debug-режиме консоль не фильтруем — нужен полный поток запросов/ответов.
+    # В обычном режиме в консоль идут только значимые строки и все ошибки.
+    debug_console = proxy_env.get("PROXY_DEBUG") == "1"
+    proxy_console_filter = None if debug_console else PROXY_CONSOLE_FILTERS
     
     # Создаём процессы
     proxy_process = create_process("proxy", proxy_cmd, env=proxy_env, logger=logger)
@@ -224,31 +301,55 @@ def main():
             logger=logger
         )
     
-    logger.info("Процессы запущены:")
-    logger.info("  - proxy: PID %s на порту %s", proxy_process.pid, args.proxy_port)
+    # Компактный баннер: что запущено, на каких портах, PID, лог, как остановить.
+    banner = [
+        "",
+        "─" * 68,
+        "  kasiro-proxy launcher",
+        f"  proxy      PID {proxy_process.pid:<7} http://0.0.0.0:{args.proxy_port}   ({args.proxy_app})",
+    ]
     if dashboard_process:
-        logger.info("  - dashboard: PID %s на порту %s", dashboard_process.pid, args.dashboard_port)
-    logger.info("Нажмите Ctrl+C для остановки")
-    
-    # Запускаем потоки для чтения вывода каждого процесса
-    # Потоки daemon=True закроются автоматически при завершении программы
-    # proxy: output_to_console=False — логи только в файл (кроме [retry])
+        banner.append(
+            f"  dashboard  PID {dashboard_process.pid:<7} "
+            f"http://localhost:{args.dashboard_port}   (dashboard:app)"
+        )
+    if debug_console:
+        banner.append("  режим      debug — в консоль идёт весь вывод proxy")
+    banner.append(f"  лог        {log_file}")
+    banner.append("  Ctrl+C — выйти из лаунчера (процессы продолжат работу); kill <PID> — остановить вручную")
+    banner.append("─" * 68)
+    logger.info("\n".join(banner))
+
+    # Потоки для чтения вывода каждого процесса (daemon=True закроются вместе с программой).
+    # В консоль идёт только значимое: PROXY_CONSOLE_FILTERS (в debug-режиме — ничего не
+    # фильтруется) плюс любые строки с ошибками. Полный поток всегда пишется в лог-файл.
     proxy_thread = threading.Thread(
         target=stream_output,
-        args=(proxy_process, "proxy", logger, True),  # Только в файл
+        kwargs={
+            "process": proxy_process,
+            "prefix": "proxy",
+            "logger": logger,
+            "output_to_console": True,
+            "console_filter": proxy_console_filter,
+        },
         daemon=True,
-        name="proxy-output"
+        name="proxy-output",
     )
-    
-    
+
     proxy_thread.start()
-    
+
     if dashboard_process:
         dashboard_thread = threading.Thread(
             target=stream_output,
-            args=(dashboard_process, "dashboard", logger, False),  # Только в файл
+            kwargs={
+                "process": dashboard_process,
+                "prefix": "dashboard",
+                "logger": logger,
+                "output_to_console": True,
+                "console_filter": DASHBOARD_CONSOLE_FILTERS,
+            },
             daemon=True,
-            name="dashboard-output"
+            name="dashboard-output",
         )
         dashboard_thread.start()
     
@@ -257,18 +358,26 @@ def main():
         while True:
             # Проверяем, живы ли процессы
             proxy_alive = proxy_process.poll() is None
-            dashboard_alive = dashboard_process is None or dashboard_process.poll() is None
+            dashboard_alive = dashboard_process is not None and dashboard_process.poll() is None
             
             if not proxy_alive and not dashboard_alive:
-                logger.info("Все процессы завершились")
+                exited = [f"proxy (код {proxy_process.returncode})"]
+                if dashboard_process is not None:
+                    exited.append(f"dashboard (код {dashboard_process.returncode})")
+                logger.info("Все процессы завершились: %s", ", ".join(exited))
                 break
             
             # Небольшая пауза чтобы не грузить CPU
             time.sleep(0.1)
     
     except KeyboardInterrupt:
-        # Выходим сразу, НЕ завершая процессы
-        print("\n🛑 proxy_launcher завершён (процессы остались работать)")
+        # Выходим сразу, НЕ завершая дочерние процессы
+        pids = [str(proxy_process.pid)]
+        if dashboard_process is not None:
+            pids.append(str(dashboard_process.pid))
+        print(f"\n🛑 Лаунчер остановлен. Процессы продолжают работать (PID: {', '.join(pids)})", flush=True)
+        print(f"   Остановить вручную: kill {' '.join(pids)}", flush=True)
+        print(f"   Полный лог: {log_file}", flush=True)
         os._exit(0)
     
     finally:

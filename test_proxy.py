@@ -115,12 +115,68 @@ def strip_think_from_sse_line(line: str) -> str:
         pass
     return line
 
+def detect_stream_ban(line) -> str | None:
+    """
+    Возвращает текст бана, если строка потока сигнализирует о блокировке.
+
+    Формат бана у upstream бывает разным:
+      - обычный JSON вне data: {"message": "Пользователь заблокирован", ...}
+      - SSE-чанк в non-stream формате: data: {"choices":[{"message":{"content":"..."}}]}
+      - SSE-чанк в стриминговом формате: data: {"choices":[{"delta":{"content":"..."}}]}
+    """
+    if line is None:
+        return None
+    line_str = line.decode() if isinstance(line, bytes) else line
+    if not line_str or not line_str.strip():
+        return None
+
+    payload = line_str.strip()
+    if payload.startswith('data:'):
+        payload = payload[5:].strip()
+        if payload == '[DONE]':
+            return None
+
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    candidates = []
+    for key in ('message', 'error', 'detail'):
+        value = data.get(key)
+        if isinstance(value, str):
+            candidates.append(value)
+        elif isinstance(value, dict):
+            content = value.get('content')
+            if isinstance(content, str):
+                candidates.append(content)
+
+    for choice in data.get('choices') or []:
+        if not isinstance(choice, dict):
+            continue
+        for key in ('message', 'delta'):
+            block = choice.get(key)
+            if isinstance(block, dict):
+                content = block.get('content')
+                if isinstance(content, str):
+                    candidates.append(content)
+            elif isinstance(block, str):
+                candidates.append(block)
+
+    for text in candidates:
+        if 'заблокирован' in text:
+            return text
+    return None
+
+
 def stream_generator(line_iter, first_line, resp, account_id, model, input_tokens, current_account_id):
     """
     Прямая потоковая отдача SSE без накопления в память.
 
     Первый чанк (first_line) уже был peek'нут в handler'е — отдаём его первым.
-    Каждый чанк проверяется на JSON с "заблокирован":
+    Каждый чанк проверяется на бан ("заблокирован") в message.content и delta.content:
       - если бан найден mid-stream (headers уже отправлены, аккаунт не переключить)
         → отдаём SSE-ошибку и завершаем поток.
     """
@@ -144,40 +200,26 @@ def stream_generator(line_iter, first_line, resp, account_id, model, input_token
 
             line_str = line.decode() if isinstance(line, bytes) else line
 
-            # Non-SSE JSON — проверка на бан
-            if not line_str.startswith('data:') and line_str.strip():
-                try:
-                    json_data = json.loads(line_str)
-                    msg = json_data.get('message', '')
-                    if isinstance(msg, str) and 'заблокирован' in msg:
-                        print(f"[banned] Бан в mid-stream (JSON): {msg}")
-                        yield f'data: {json.dumps({"error": "Account is banned"}, ensure_ascii=False)}\n\n'
-                        yield 'data: [DONE]\n\n'
-                        return
-                except json.JSONDecodeError:
-                    pass
-
             if line_str.strip() == 'data: [DONE]':
                 yield f'data: {json.dumps({"done": True})}\n\n'
                 return
 
-            # SSE чанк — фильтр think-тегов + проверка на бан в content + usage
+            # Бан может прийти как обычный JSON, так и внутри SSE-чанка
+            # (message.content — non-stream формат, delta.content — стрим).
+            ban_text = detect_stream_ban(line_str)
+            if ban_text is not None:
+                print(f"[banned] Бан в mid-stream: {ban_text}")
+                yield f'data: {json.dumps({"error": "Account is banned"}, ensure_ascii=False)}\n\n'
+                yield 'data: [DONE]\n\n'
+                return
+
+            # SSE чанк — фильтр think-тегов + попытка достать usage
             if line_str.startswith('data: '):
                 line_str = strip_think_from_sse_line(line_str)
                 try:
                     payload_str = line_str[6:]
                     if payload_str.strip() != '[DONE]':
                         data = json.loads(payload_str)
-
-                        # Проверка бана в message.content
-                        for choice in data.get('choices', []):
-                            msg = choice.get('message', {})
-                            content = msg.get('content')
-                            if isinstance(content, str) and 'заблокирован' in content:
-                                print(f"[banned] Бан в SSE чанке: {content}")
-                                yield f'data: {json.dumps({"error": "Account is banned"}, ensure_ascii=False)}\n\n'
-                                yield 'data: [DONE]\n\n'
-                                return
 
                         # Попытка достать usage (если upstream прислал)
                         usage = data.get('usage') or {}
@@ -524,11 +566,21 @@ async def proxy(request: Request):
             )
 
 
-    # Обработка ошибок в stream режиме — если 401 или 429, это бан
+    # Обработка ошибок в stream режиме — если 401 или 429, это бан.
+    # Исключение здесь никто не ловит (ответ уже формируется в handler'е),
+    # поэтому отдаём клиенту SSE-ошибку вместо raise.
     if resp.status_code in [429, 401]: # type: ignore
         code_name = "rate_limit_exceeded" if resp.status_code == 429 else "unauthorized"
         print(f"[retry] Стрим: Аккаунт {current_account_id} вернул {resp.status_code} ({code_name})")
-        raise BanDetectedException(f"Account '{get_current_account_id()}' returned {resp.status_code}") # type: ignore
+        err_body = (
+            'data: ' + json.dumps({"error": "All accounts are banned"}, ensure_ascii=False) + '\n\n'
+            + 'data: [DONE]\n\n'
+        )
+        return Response(
+            content=err_body,
+            status_code=403,
+            media_type='text/event-stream',
+        )
     elif resp.status_code != 200: # type: ignore
         # Ошибка другого типа — возвращаем клиенту
         return Response(content=resp.text, status_code=resp.status_code) # type: ignore
@@ -536,8 +588,8 @@ async def proxy(request: Request):
     if payload.get('stream', True):
         # --- Stream handling with retry loop for ban detection ---
         # Не накапливаем чанки в память. Делаем только peek первого чанка,
-        # чтобы отловить бан-JSON (upstream при бане отдаёт HTTP 200 + обычный
-        # JSON {"message": "Пользователь заблокирован", ...} даже при stream=true).
+        # чтобы отловить бан: upstream отдаёт HTTP 200, а признак бана приходит
+        # либо обычным JSON, либо первым SSE-чанком (message.content/delta.content).
         max_attempts = len(ACCOUNTS)
 
         for attempt in range(max_attempts):
@@ -556,24 +608,13 @@ async def proxy(request: Request):
                     current_account_id = 'account_' + ACCOUNT_IDS[current_acc_index]
                     continue
 
-            # --- Peek первого чанка: ловим бан-JSON ---
+            # --- Peek первого чанка: ловим бан-JSON / бан-чанк ---
             line_iter = resp.iter_lines(decode_unicode=False)
             first_line = next(line_iter, None)
-            ban_found = False
+            ban_text = detect_stream_ban(first_line)
 
-            if first_line:
-                first_str = first_line.decode() if isinstance(first_line, bytes) else first_line
-                if not first_str.startswith('data:') and first_str.strip():
-                    try:
-                        json_data = json.loads(first_str)
-                        msg = json_data.get('message', '')
-                        if isinstance(msg, str) and 'заблокирован' in msg:
-                            print(f"[banned] Запрещённый ответ от upstream (JSON): {msg}")
-                            ban_found = True
-                    except json.JSONDecodeError:
-                        pass
-
-            if ban_found:
+            if ban_text is not None:
+                print(f"[banned] Запрещённый ответ от upstream: {ban_text}")
                 try:
                     resp.close()
                 except Exception:
@@ -582,7 +623,7 @@ async def proxy(request: Request):
                 if is_test_request:
                     print(f"[retry] Бан детектирован (тестовый режим), аккаунт не переключается")
                     err_body = (
-                        'data: ' + json.dumps({"error": "Account is banned"}, ensure_ascii=False) + '\n\n'
+                        'data: ' + json.dumps({"error": "All accounts are banned"}, ensure_ascii=False) + '\n\n'
                         + 'data: [DONE]\n\n'
                     )
                     return Response(

@@ -9,11 +9,15 @@ python proxy_launcher.py
 ```
 
 **Поведение:**
-- `[retry]` логи (переключение аккаунтов, 429 ошибки) → **консоль + файл**
-- `[proxy]` логи (запросы к API) → **только файл** (`proxy_launcher.log`)
-- Запросы/ответы proxy → **только файл**
+- баннер при старте (один раз): процессы, порты, PID, лог-файл, как остановить
+- `[retry]`, `[banned]`, `[ban_check]`, `[stats]` → **консоль + файл**
+- строки старта/остановки uvicorn (`Uvicorn running on ...`, `Application startup complete`, ...) → **консоль + файл**
+- любые строки с `ERROR`, `CRITICAL`, `Traceback`, `Exception`, `Error` и продолжения traceback'а → **консоль + файл** (фильтр на них не действует)
+- `[proxy]` логи (запросы к API), access-логи uvicorn (`INFO: 127.0.0.1 - "POST /v1/chat/completions ..."`), тела payload'ов → **только файл** (`proxy_launcher.log`)
 
 **Использование:** повседневная работа, когда не нужно отлаживать запросы.
+
+Фильтр консоли задаётся константами `PROXY_CONSOLE_FILTERS` и `DASHBOARD_CONSOLE_FILTERS` в `proxy_launcher.py` (список подстрок).
 
 ---
 
@@ -36,10 +40,14 @@ python proxy_launcher.py --debug
 ```
 
 **Поведение:**
+- фильтрация консоли ОТКЛЮЧЕНА — в консоль идёт весь поток proxy (как и раньше)
 - `[retry]` логи → **консоль + файл**
 - `[proxy]` логи (запросы к API) → **консоль + файл**
 - Payload запросов (без tools и system messages) → **консоль + файл**
 - Статусы ответов (200, 429, др.) → **консоль + файл**
+
+`--debug` и `PROXY_DEBUG=1` включают одно и то же: полный вывод proxy в консоль.
+Баннер в этом режиме добавляет строку `режим debug — в консоль идёт весь вывод proxy`.
 
 **Использование:** отладка проблем с запросами, анализ payload'ов.
 
@@ -49,7 +57,7 @@ python proxy_launcher.py --debug
 
 ### Файл: `proxy_launcher.log`
 
-Содержит **все** логи от обоих процессов (proxy + compat) с метками времени:
+Содержит **все** логи от обоих процессов (proxy + dashboard) с метками времени:
 
 ```
 [2026-09-15 13:45:00] [Launcher] Рабочая директория: /home/kasiro/Документы/python_projects/test_revers_proxy
@@ -96,10 +104,11 @@ python proxy_launcher.py --help
 ```
 
 - `--proxy-port <port>` — порт proxy (по умолчанию: 5000)
-- `--compat-port <port>` — порт compat proxy (по умолчанию: 9625)
-- `--upstream-url <url>` — URL upstream для compat proxy
+- `--proxy-app <module:app>` — приложение proxy (по умолчанию: `test_proxy:app`)
+- `--dashboard` — запустить также dashboard (localhost:5001)
+- `--dashboard-port <port>` — порт dashboard (по умолчанию: 5001)
 - `--reload` — hot-reload для uvicorn
-- `--debug` — включить debug логи proxy (запросы/ответы)
+- `--debug` — включить debug логи proxy (запросы/ответы); консоль не фильтруется
 
 ---
 

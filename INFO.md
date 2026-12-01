@@ -51,6 +51,15 @@ Reverse-proxy для OpenRouter-подобного API (odirouter.ai) с пул�
 4. Наблюдение из логов: большинство аккаунтов пула отдают `401 Unauthorized` или `429` — вероятно, истекли cookies/session (нужна переавторизация). Аккаунт `11466` вернул `403 model_not_allowed` для `free-gemini-2.5-flash` — модель не разрешена на этом аккаунте; цикл retry прерывается на статусах кроме `429`/`401`.
 5. Перезапуск: НЕ использовать `pkill -f` (убивает собственную оболочку). PID искать через `ps -eo pid,args | rg '[u]vicorn (test_proxy|dashboard):app'`, затем `kill`; dashboard может требовать `kill -9`. Запуск: `nohup .venv/bin/python proxy_launcher.py --dashboard > /tmp/opencode/launcher_run.log 2>&1 &`.
 
+## Консольный вывод лаунчера (переработано 2026-12-01)
+- Баннер при старте: процессы, порты, PID, лог-файл, способ остановки (+ строка `режим debug`, если включён `--debug`/`PROXY_DEBUG=1`).
+- venv логируется ДО проверки существования (`proxy_launcher.py` → `logger.info("venv: %s")`), путь реальный; старая строка была недостижима после `sys.exit(1)`.
+- Фильтр консоли: `PROXY_CONSOLE_FILTERS` / `DASHBOARD_CONSOLE_FILTERS` (списки подстрок) + `ERROR_MARKERS` (ERROR/CRITICAL/Traceback/Exception/Error), которые показываются всегда; traceback выводится целиком (режим `in_traceback` до строки-исключения без отступа).
+- `stream_output(..., console_filter=...)` принимает `None` (показывать всё), `str` (подстрока), последовательность подстрок или callable. В debug-режиме фильтр отключён (`console_filter=None`).
+- Access-логи uvicorn, `[proxy]` и тела payload'ов в консоль больше не идут — только в `proxy_launcher.log`.
+- Исправлен баг: при отсутствии dashboard цикл ожидания не завершался никогда (`dashboard_process is None` считалось «жив») → лаунчер висел после падения proxy. Теперь `dashboard_process is not None and poll() is None`.
+- Исправлен баг: сообщения перед `os._exit(0)` терялись при перенаправлении в файл (не было `flush=True`).
+
 ## Проверка
 ```bash
 curl -sS -N -m 60 -X POST http://localhost:5000/v1/chat/completions \
