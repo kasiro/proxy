@@ -251,16 +251,19 @@ def main():
         logger.error("venv не найден: %s (создайте окружение: uv sync)", proxy_venv)
         sys.exit(1)
 
-    # Формируем команды для uvicorn с полными путями
-    proxy_uvicorn = proxy_venv / "bin" / "uvicorn"
-    dashboard_uvicorn = dashboard_venv / "bin" / "uvicorn"
+    # Запускаем uvicorn как модуль: python -m uvicorn, а НЕ .venv/bin/uvicorn.
+    # Причина: venv переносили (Документы -> Documents), и shebang в консольных
+    # скриптах venv остался старым — прямой запуск падает с ENOENT («bad interpreter»).
+    # Интерпретатор venv при этом работает, поэтому модульный запуск надёжнее.
+    proxy_python = proxy_venv / "bin" / "python"
+    dashboard_python = dashboard_venv / "bin" / "python"
 
-    if not proxy_uvicorn.exists():
-        logger.error("uvicorn не найден в venv: %s (выполните: uv sync)", proxy_uvicorn)
+    if not proxy_python.exists():
+        logger.error("python не найден в venv: %s (выполните: uv sync)", proxy_python)
         sys.exit(1)
 
     proxy_cmd = [
-        str(proxy_uvicorn),
+        str(proxy_python), "-m", "uvicorn",
         args.proxy_app,
         "--host", "0.0.0.0",
         "--port", str(args.proxy_port),
@@ -286,7 +289,7 @@ def main():
     dashboard_thread = None
     if args.dashboard:
         dashboard_cmd = [
-            str(dashboard_uvicorn),
+            str(dashboard_python), "-m", "uvicorn",
             "dashboard:app",
             "--host", "localhost",
             "--port", str(args.dashboard_port),
