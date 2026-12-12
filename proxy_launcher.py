@@ -149,7 +149,14 @@ def matches_filter(line, filters):
     return any(str(pattern) in line for pattern in filters)
 
 
-def stream_output(process, prefix, logger, output_to_console=True, console_filter=None):
+def stream_output(
+    process,
+    prefix,
+    logger,
+    output_to_console=True,
+    console_filter=None,
+    console_patterns=None,
+):
     """
     Поток для чтения вывода процесса.
     Читает пока процесс жив или пока есть данные в буфере.
@@ -163,8 +170,14 @@ def stream_output(process, prefix, logger, output_to_console=True, console_filte
         prefix: префикс для логов
         logger: logger объект
         output_to_console: если True — выводить на консоль, если False — только в файл
-        console_filter: что дополнительно пускать в консоль (см. matches_filter)
+        console_filter: устаревший одиночный фильтр (строка/предикат); сохранён
+                        для обратной совместимости, используется только если
+                        console_patterns не задан
+        console_patterns: список подстрок (например PROXY_CONSOLE_FILTERS) —
+                          что пускать в консоль; None — показывать всё
     """
+    # console_patterns приоритетнее одиночного console_filter.
+    effective_filter = console_patterns if console_patterns is not None else console_filter
     in_traceback = False
     try:
         for line in process.stdout:
@@ -176,7 +189,7 @@ def stream_output(process, prefix, logger, output_to_console=True, console_filte
 
             if output_to_console:
                 is_error = any(marker in line_stripped for marker in ERROR_MARKERS)
-                if is_error or in_traceback or matches_filter(line_stripped, console_filter):
+                if is_error or in_traceback or matches_filter(line_stripped, effective_filter):
                     print(f"[{prefix}] {line_stripped}", flush=True)
 
             # Первая строка traceback'а включает «режим продолжения»: тела,
@@ -242,9 +255,16 @@ def main():
     logger, log_file = setup_logging(workdir)
 
     # Определяем путь к venv. Proxy и dashboard запускаются из одного окружения.
+    # Логируем пути ДО проверки существования: строка должна быть видна всегда,
+    # в том числе когда venv отсутствует и лаунчер завершается с ошибкой.
     proxy_venv = workdir / ".venv"
     dashboard_venv = proxy_venv
-    logger.info("venv: %s", proxy_venv)
+    logger.info("Proxy venv: %s", proxy_venv)
+    logger.info(
+        "Dashboard venv: %s%s",
+        dashboard_venv,
+        "" if args.dashboard else " (dashboard не запрошен)",
+    )
 
     # Проверяем существование venv
     if not proxy_venv.exists():
@@ -279,7 +299,7 @@ def main():
     # В debug-режиме консоль не фильтруем — нужен полный поток запросов/ответов.
     # В обычном режиме в консоль идут только значимые строки и все ошибки.
     debug_console = proxy_env.get("PROXY_DEBUG") == "1"
-    proxy_console_filter = None if debug_console else PROXY_CONSOLE_FILTERS
+    proxy_console_patterns = None if debug_console else PROXY_CONSOLE_FILTERS
     
     # Создаём процессы
     proxy_process = create_process("proxy", proxy_cmd, env=proxy_env, logger=logger)
@@ -305,27 +325,30 @@ def main():
         )
     
     # Компактный баннер: что запущено, на каких портах, PID, лог, как остановить.
+    separator = "=" * 68
     banner = [
         "",
-        "─" * 68,
-        "  kasiro-proxy launcher",
-        f"  proxy      PID {proxy_process.pid:<7} http://0.0.0.0:{args.proxy_port}   ({args.proxy_app})",
+        separator,
+        " kasiro-proxy",
+        f" {'proxy':<9} : app={args.proxy_app}  port={args.proxy_port}  pid={proxy_process.pid}",
     ]
     if dashboard_process:
         banner.append(
-            f"  dashboard  PID {dashboard_process.pid:<7} "
-            f"http://localhost:{args.dashboard_port}   (dashboard:app)"
+            f" {'dashboard':<9} : app=dashboard:app  port={args.dashboard_port}  "
+            f"pid={dashboard_process.pid}"
         )
+    else:
+        banner.append(f" {'dashboard':<9} : off")
     if debug_console:
-        banner.append("  режим      debug — в консоль идёт весь вывод proxy")
-    banner.append(f"  лог        {log_file}")
-    banner.append("  Ctrl+C — выйти из лаунчера (процессы продолжат работу); kill <PID> — остановить вручную")
-    banner.append("─" * 68)
+        banner.append(f" {'debug':<9} : в консоль идёт весь вывод proxy")
+    banner.append(f" {'log file':<9} : {log_file}")
+    banner.append(" Ctrl+C — выйти, процессы остаются в фоне")
+    banner.append(separator)
     logger.info("\n".join(banner))
 
     # Потоки для чтения вывода каждого процесса (daemon=True закроются вместе с программой).
-    # В консоль идёт только значимое: PROXY_CONSOLE_FILTERS (в debug-режиме — ничего не
-    # фильтруется) плюс любые строки с ошибками. Полный поток всегда пишется в лог-файл.
+    # В консоль идёт только значимое: PROXY_CONSOLE_FILTERS (в debug-режиме фильтр снят)
+    # плюс любые строки с ошибками. Полный поток всегда пишется в лог-файл.
     proxy_thread = threading.Thread(
         target=stream_output,
         kwargs={
@@ -333,7 +356,7 @@ def main():
             "prefix": "proxy",
             "logger": logger,
             "output_to_console": True,
-            "console_filter": proxy_console_filter,
+            "console_patterns": proxy_console_patterns,
         },
         daemon=True,
         name="proxy-output",
@@ -349,7 +372,7 @@ def main():
                 "prefix": "dashboard",
                 "logger": logger,
                 "output_to_console": True,
-                "console_filter": DASHBOARD_CONSOLE_FILTERS,
+                "console_patterns": DASHBOARD_CONSOLE_FILTERS,
             },
             daemon=True,
             name="dashboard-output",

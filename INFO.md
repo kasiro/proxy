@@ -53,9 +53,9 @@ Reverse-proxy для OpenRouter-подобного API (odirouter.ai) с пул�
 
 ## Консольный вывод лаунчера (переработано 2026-12-01)
 - Баннер при старте: процессы, порты, PID, лог-файл, способ остановки (+ строка `режим debug`, если включён `--debug`/`PROXY_DEBUG=1`).
-- venv логируется ДО проверки существования (`proxy_launcher.py` → `logger.info("venv: %s")`), путь реальный; старая строка была недостижима после `sys.exit(1)`.
+- venv логируется ДО проверки существования двумя строками — `Proxy venv: <path>` и `Dashboard venv: <path>` (вторая с пометкой «dashboard не запрошен» без `--dashboard`), путь реальный; старая строка была недостижима после `sys.exit(1)`.
 - Фильтр консоли: `PROXY_CONSOLE_FILTERS` / `DASHBOARD_CONSOLE_FILTERS` (списки подстрок) + `ERROR_MARKERS` (ERROR/CRITICAL/Traceback/Exception/Error), которые показываются всегда; traceback выводится целиком (режим `in_traceback` до строки-исключения без отступа).
-- `stream_output(..., console_filter=...)` принимает `None` (показывать всё), `str` (подстрока), последовательность подстрок или callable. В debug-режиме фильтр отключён (`console_filter=None`).
+- `stream_output(..., console_patterns=...)` принимает список подстрок (None — показывать всё). Старый параметр `console_filter` (`None`/`str`/последовательность/callable) сохранён для обратной совместимости и используется, только если `console_patterns` не задан. В debug-режиме фильтр отключён (`console_patterns=None`).
 - Access-логи uvicorn, `[proxy]` и тела payload'ов в консоль больше не идут — только в `proxy_launcher.log`.
 - Исправлен баг: при отсутствии dashboard цикл ожидания не завершался никогда (`dashboard_process is None` считалось «жив») → лаунчер висел после падения proxy. Теперь `dashboard_process is not None and poll() is None`.
 - Исправлен баг: сообщения перед `os._exit(0)` терялись при перенаправлении в файл (не было `flush=True`).
